@@ -12,7 +12,7 @@ TARES controls the local state sensitivity of the residual between a one-step va
 
 Each configuration uses three training seeds (0, 1, 2) and 1M updates. The D4RL common average covers 23 non-overlapping tasks: 9 MuJoCo, 6 AntMaze and 8 Adroit human/cloned. The 4 Adroit expert tasks enter Adroit (12) only. Table 1 commands generate the TARES column; published comparison scores follow their cited sources.
 
-[The task manifest](paper_tasks.csv) lists every environment ID, group, and actor/critic setting. OGBench uses the corresponding GFP family profiles and D4RL AntMaze/Adroit use the task profiles from the [GFP parameter table](https://github.com/Simple-Robotics/guided-flow-policy/blob/1abbd5f0e287caf9bda70e7bc655d0a499ac8401/hyperparams/gfp_params.csv). D4RL MuJoCo presets transfer the corresponding GFP Minari-medium profile for each locomotor. If using a different task profile, pass a complete manifest with `--profiles <csv>`; task membership and table grouping stay fixed.
+[The task manifest](paper_tasks.csv) lists every environment ID, group, and actor/critic setting. OGBench uses the corresponding GFP family profiles and D4RL AntMaze/Adroit use the task profiles from the [GFP parameter table](https://github.com/Simple-Robotics/guided-flow-policy/blob/1abbd5f0e287caf9bda70e7bc655d0a499ac8401/hyperparams/gfp_params.csv). D4RL MuJoCo presets transfer the corresponding GFP Minari-medium profile for each locomotor. If using a different task profile, pass a complete manifest with `--profiles <csv>`; task membership, table grouping, and the reference-flow integration budget stay fixed (10 Euler steps, or 30 for HumanoidMaze-Large).
 
 ## Setup and commands
 
@@ -38,6 +38,6 @@ Each job saves its task settings and checkpoints in its own configuration-specif
 
 ## Implementation
 
-[The training runner](tares_runner.py) constructs the transition-aligned symmetric probes and evaluates the actor–flow residual using a shared latent. It calibrates an exponential moving average of the batch 75th percentile from 100K to 200K, then applies the gated excess penalty, conflict projection and 0.25 gradient norm cap. The auxiliary weight follows a sine-squared window from 200K to 733,333 with maximum 0.03. The persistent variant keeps the auxiliary term available after calibration. The amplitude variants change the amplitude source while keeping the logged transition direction.
+[The training runner](tares_runner.py) constructs the transition-aligned symmetric probes and evaluates the actor–flow residual using a shared latent. It calibrates an exponential moving average of the batch 75th percentile from 100K to 200K, then applies the gated excess penalty, conflict projection and 0.25 gradient norm cap. The auxiliary weight follows a sine-squared window at normalized training progress `0.20 < step / total_updates < 0.7333`, with maximum 0.03. At 1M updates, the endpoints are 200,000 and 733,300; the weight is zero at both endpoints. The persistent variant keeps the auxiliary term available after calibration. The amplitude variants change the amplitude source while keeping the logged transition direction.
 
 Run the local protocol checks with `python -m unittest -q`.

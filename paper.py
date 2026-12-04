@@ -16,6 +16,11 @@ RUNNER = HERE / "tares_runner.py"
 STEPS = 1_000_000
 SEEDS = (0, 1, 2)
 GRID = (250_000, 500_000, 750_000, STEPS)
+# The paper defines the intervention window in normalized progress.
+# The endpoint is 0.7333 (not the repeating decimal 0.73333...).
+CALIBRATION_START = 10 * STEPS // 100
+CALIBRATION_END = 20 * STEPS // 100
+ACTIVE_END = 7333 * STEPS // 10_000
 FULL = "tares"
 OFF = "auxiliary_off"
 ABLATIONS = (FULL, "no_projection", "persistent_auxiliary", "gaussian_amplitude", "uniform_amplitude")
@@ -28,8 +33,8 @@ DEFAULTS = dict(
     steps=STEPS, eval_every=GRID[0], eval_episodes=20, final_eval_episodes=100,
     log_every=10_000, save_every=50_000, require_gpu=True, hidden=512, depth=4,
     time_dim=64, lr=3e-4, tau=0.005, probe_radius=0.08, probe_steps=100_000,
-    probe_burn_in=2_000, calibration_start=100_000, calibration_end=200_000,
-    active_end=733_333, budget_multiplier=1.25, budget_ema_beta=0.99,
+    probe_burn_in=2_000, calibration_start=CALIBRATION_START, calibration_end=CALIBRATION_END,
+    active_end=ACTIVE_END, budget_multiplier=1.25, budget_ema_beta=0.99,
     min_tangent_budget=1e-4, lambda_max=0.03, auxiliary_grad_ratio=0.25,
     safety_margin=0.0, safety_temperature=0.05, max_residual=1.5,
     min_probe_rms=1e-4, min_gate_mass=0.05, probe_denominator_floor=1e-6,
@@ -52,6 +57,9 @@ def read_manifest(path):
                 raise ValueError(f"{row['dataset']}: cannot change paper grouping or experiment membership")
         row["profile"] = {k: typ(row[k]) for k, typ in PROFILE_TYPES.items()}
         p = row["profile"]
+        expected_flow_steps = 30 if row["group"] == "humanoidmaze-large-navigate" else 10
+        if p["flow_steps"] != expected_flow_steps:
+            raise ValueError(f"{row['dataset']}: the paper requires {expected_flow_steps} Euler steps")
         if not (p["batch_size"] > 0 and p["flow_steps"] > 0 and
                 0 < p["discount"] <= 1 and p["alpha"] > 0 and p["eta_temperature"] >= 0 and
                 math.isfinite(p["alpha"]) and math.isfinite(p["eta_temperature"])):

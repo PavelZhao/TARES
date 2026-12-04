@@ -45,6 +45,32 @@ class Protocol(unittest.TestCase):
         self.assertEqual(collections.Counter(r["group"] for r in rows if r["suite"]=="d4rl"),p.GROUP_COUNTS)
         self.assertEqual(sorted(collections.Counter(r["group"] for r in rows if r["suite"]=="ogbench").values()),[5]*10)
 
+    def test_protocol_schedule_and_euler_steps(self):
+        for mode in p.MODES:
+            with self.subTest(mode=mode):
+                rows, jobs = self.make(mode)
+                by_task = {r["dataset"]: r["group"] for r in rows}
+                for job in jobs:
+                    self.assertEqual(
+                        (job["calibration_start"], job["calibration_end"], job["active_end"]),
+                        (100_000, 200_000, 733_300),
+                    )
+                    group = by_task[job["dataset"]]
+                    self.assertEqual(job["profile"]["flow_steps"], 30 if group == "humanoidmaze-large-navigate" else 10)
+
+    def test_custom_profiles_keep_paper_euler_budget(self):
+        with self.manifest.open(newline="", encoding="utf-8") as input_file:
+            rows = list(csv.DictReader(input_file))
+        custom = self.root / "custom.csv"
+        for group, invalid_steps in (("humanoidmaze-large-navigate", "10"), ("scene-play", "30")):
+            with self.subTest(group=group):
+                altered = [dict(row) for row in rows]
+                row = next(row for row in altered if row["group"] == group)
+                row["flow_steps"] = invalid_steps
+                p.write_csv(custom, altered)
+                with self.assertRaisesRegex(ValueError, "paper requires .* Euler steps"):
+                    p.make_plan("table1", self.root, custom)
+
     def test_control_only_changes_auxiliary(self):
         _, jobs = self.make("matched12")
         base, full = jobs[:2]
