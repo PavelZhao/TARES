@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import csv
 import json
 import math
@@ -19,6 +18,8 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
+
+RUNNER_VERSION = "1"  # Bump with the planner when training behavior changes.
 
 
 # ============================================================
@@ -772,13 +773,11 @@ def train(job: Dict[str, Any]):
     method = job["method"]
     seed = int(job["seed"])
     output = Path(job["output"])
-    from paper import digest
-    identity = {k: v for k, v in job.items() if k not in ("config_id", "output")}
-    if digest(identity) != job["config_id"] or output.name != job["config_id"]:
-        raise ValueError("Invalid configuration fingerprint")
-    if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != job["runner_sha256"]:
-        raise ValueError("Runner version differs from planned job")
-    if json.loads((output / "job.json").read_text()) != job or (output / "final.json").exists():
+    from paper import json_text, same_config, validate_checkpoint, validate_job
+    config = validate_job(job, runner_version=RUNNER_VERSION)
+    config_text = json_text(config)
+    if (not same_config(json.loads((output / "job.json").read_text()), job)
+            or (output / "final.json").exists()):
         raise ValueError("Refusing a mismatched or already finalized job")
     if not (output / "checkpoint.pt").exists() and any(
         (output / f).exists() for f in ("metrics.csv", "training_metrics.csv")
@@ -876,8 +875,7 @@ def train(job: Dict[str, Any]):
 
     if checkpoint_path.exists():
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        if ckpt.get("config_id") != job["config_id"] or ckpt.get("device_type") != device.type:
-            raise ValueError("Checkpoint does not match this run or device type")
+        validate_checkpoint(ckpt, config, device.type)
         if not 0 <= int(ckpt["step"]) <= steps:
             raise ValueError("Invalid checkpoint step")
         actor.load_state_dict(ckpt["actor"])
@@ -904,7 +902,7 @@ def train(job: Dict[str, Any]):
             "target_critic": target_critic.state_dict(),
             "optimizer": optimizer.state_dict(),
             "step": step,
-            "config_id": job["config_id"],
+            "job_config": config,
             "device_type": device.type,
             "rng_state": rng_state(device),
             "probe_cursor": probe.cursor,
@@ -1187,7 +1185,7 @@ def train(job: Dict[str, Any]):
                 "method": method,
                 "seed": seed,
                 "eval_episodes": ep_count,
-                "config_id": job["config_id"],
+                "job_config": config_text,
                 "score_kind": job["score_kind"],
                 **ev,
                 "elapsed_sec": time.time() - t0,
@@ -1203,7 +1201,7 @@ def train(job: Dict[str, Any]):
     if final_eval is None:
         with metrics_path.open(newline="") as f:
             found = [row for row in csv.DictReader(f) if int(row["step"]) == steps]
-        if len(found) != 1 or found[0]["config_id"] != job["config_id"]:
+        if len(found) != 1 or found[0].get("job_config") != config_text:
             raise ValueError("Final checkpoint is missing its unique evaluation")
         final_eval = {k: float(found[0][k]) for k in ("score", "raw_return", "success_rate")}
     try:
@@ -1218,7 +1216,7 @@ def train(job: Dict[str, Any]):
         "seed": seed,
         "steps": steps,
         "eval_episodes": final_eval_episodes,
-        "config_id": job["config_id"],
+        "job_config": config,
         "score_kind": job["score_kind"],
         **final_eval,
         "elapsed_sec": time.time() - t0,

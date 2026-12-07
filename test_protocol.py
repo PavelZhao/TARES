@@ -22,14 +22,14 @@ class Protocol(unittest.TestCase):
     def fake(self, j, omit=(), duplicate=None, wrong_episodes=False, changed_final=None, wrong_config=False):
         path = p.register_job(j).parent
         rows = [dict(step=s, dataset=j["dataset"], suite=j["suite"], method=j["method"], seed=j["seed"],
-                     config_id="older" if wrong_config else j["config_id"], score_kind=j["score_kind"],
+                     job_config="{}" if wrong_config else p.json_text(p.job_config(j)), score_kind=j["score_kind"],
                      eval_episodes=1 if wrong_episodes else j["final_eval_episodes"] if s==p.STEPS else j["eval_episodes"],
                      score=i+1) for i,s in enumerate(p.GRID) if s not in omit]
         if duplicate is not None:
             rows.append(dict(next(row for row in rows if row["step"] == duplicate)))
         p.write_csv(path/"metrics.csv",rows)
-        result = {k: j[k] for k in ("config_id","dataset","suite","method","seed","steps","score_kind","profile")}
-        result.update(eval_episodes=j["final_eval_episodes"], score=4 if changed_final is None else changed_final)
+        result = {k: j[k] for k in ("dataset","suite","method","seed","steps","score_kind","profile")}
+        result.update(job_config=p.job_config(j), eval_episodes=j["final_eval_episodes"], score=4 if changed_final is None else changed_final)
         p.save_json(path/"final.json",result)
 
     def test_complete_matrices(self):
@@ -76,7 +76,7 @@ class Protocol(unittest.TestCase):
         base, full = jobs[:2]
         self.assertEqual(base["lambda_max"],0)
         self.assertGreater(full["lambda_max"],0)
-        ignore={"output","config_id","method","lambda_max"}
+        ignore={"output","method","lambda_max"}
         self.assertEqual({k:v for k,v in base.items() if k not in ignore},
                          {k:v for k,v in full.items() if k not in ignore})
 
@@ -136,6 +136,52 @@ class Protocol(unittest.TestCase):
         with self.assertRaises(SystemExit):
             p.aggregate("table2",self.root,rows,jobs)
         self.assertFalse(f.exists())
+
+    def test_version_and_checkpoint_checks(self):
+        _, jobs = self.make("table2")
+        job = jobs[0]
+        config = p.validate_job(job)
+        ckpt = dict(job_config=config, device_type="cuda")
+        p.validate_checkpoint(ckpt, config, "cuda")
+        for altered in ({}, dict(ckpt, device_type="cpu"),
+                        dict(ckpt, job_config=dict(config, active_end=999_999)),
+                        dict(ckpt, job_config=dict(config, seed=False))):
+            with self.assertRaisesRegex(ValueError, "Checkpoint does not match"):
+                p.validate_checkpoint(altered, config, "cuda")
+        with self.assertRaisesRegex(ValueError, "Runner or protocol version"):
+            p.validate_job(job, runner_version="old")
+        with self.assertRaisesRegex(ValueError, "Runner or protocol version"):
+            p.validate_job(dict(job, protocol_version="old"))
+        with self.assertRaisesRegex(ValueError, "Output directory"):
+            p.validate_job(dict(job, output=str(self.root / "previous-run")))
+
+    def test_rejects_changed_plan_without_removing_earlier_report(self):
+        rows, jobs = self.make("table2")
+        for job in jobs:
+            self.fake(job)
+        previous = self.root / "reports" / "table2" / "archived" / "table2.csv"
+        previous.parent.mkdir(parents=True)
+        previous.write_text("archive")
+        with redirect_stdout(io.StringIO()):
+            report = p.aggregate("table2", self.root, rows, jobs)
+        with self.assertRaisesRegex(ValueError, "exactly one planned run"):
+            p.aggregate("table2", self.root, rows, [*jobs[:-1], jobs[0]])
+        changed = [dict(jobs[0], log_every=1), *jobs[1:]]
+        with self.assertRaisesRegex(ValueError, "Report plan changed"):
+            p.aggregate("table2", self.root, rows, changed)
+        self.assertTrue(report.exists())
+        self.assertEqual(previous.read_text(), "archive")
+
+    def test_final_config_checks_all_settings(self):
+        _, jobs = self.make("table2")
+        job = jobs[0]
+        self.fake(job)
+        path = Path(job["output"]) / "final.json"
+        final = json.loads(path.read_text())
+        final["job_config"]["eval_seed"] += 1
+        p.save_json(path, final)
+        with self.assertRaisesRegex(ValueError, "final record differs"):
+            p.checked_scores(job)
 
     def test_table1_expert_excluded_from_common_average(self):
         rows,_=self.make("table1")

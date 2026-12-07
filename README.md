@@ -34,7 +34,7 @@ Replace the experiment name with `matched12` for the auxiliary-off subset. For i
 
 The progress evaluations at 250K, 500K and 750K use 20 episodes each; the 1M evaluation uses 100. OGBench scores are success rates and D4RL scores are normalized returns, both on the 0–100 convention (D4RL scores can extend beyond it). For Table 2, Final uses the 1M score and Late weights the four evaluation checkpoints equally. The summary averages matched task–seed differences relative to full TARES. Table 1 groups equally weight tasks and reports the standard deviation across per-seed group means. The report scripts require the complete task, method, seed and checkpoint sets. If anything is missing, see `incomplete_runs.csv` instead of a partial paper table.
 
-Each job saves its task settings and checkpoints in its own configuration-specific directory. A changed parameter or runner version selects a new directory, so resume cannot reuse the earlier result under the new settings. Reports are saved under `runs/reports/<experiment>/`; the command prints the exact output path.
+Each job saves its full configuration and checkpoints under `runs/protocol-1-runner-1/`. Resume and reporting check the saved settings against the current plan. Reports are written under `runs/protocol-1-runner-1/reports/<experiment>/`; use a separate `--output` directory for a different manifest. Earlier output directories are left in place.
 
 ## Implementation
 

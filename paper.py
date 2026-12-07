@@ -1,7 +1,6 @@
 """Plan, run and aggregate TARES experiments. Planning/aggregation need only Python."""
 import argparse
 import csv
-import hashlib
 import itertools
 import json
 import math
@@ -10,9 +9,13 @@ from pathlib import Path
 import statistics as stats
 import subprocess
 import sys
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 RUNNER = HERE / "tares_runner.py"
+RUNNER_VERSION = "1"  # Keep in sync with tares_runner.py when training behavior changes.
+PROTOCOL_VERSION = "1"  # Bump when paper settings or the record format change.
+OUTPUT_NAMESPACE = f"protocol-{PROTOCOL_VERSION}-runner-{RUNNER_VERSION}"
 STEPS = 1_000_000
 SEEDS = (0, 1, 2)
 GRID = (250_000, 500_000, 750_000, STEPS)
@@ -78,8 +81,41 @@ def json_text(x):
     return json.dumps(x, sort_keys=True, allow_nan=False)
 
 
-def digest(x):
-    return hashlib.sha256(json_text(x).encode()).hexdigest()
+def job_config(job):
+    return {key: value for key, value in job.items() if key != "output"}
+
+
+def same_config(actual, expected):
+    return json_text(actual) == json_text(expected)
+
+
+def output_suffix(config):
+    """Readable job path; the complete saved configuration is the authority."""
+    profile = config["profile"]
+    profile_dir = ",".join(quote(str(profile[k]), safe="") for k in PROFILE_TYPES)
+    parts = (OUTPUT_NAMESPACE, config["mode"], config["suite"], config["dataset"],
+             config["method"], f"seed_{config['seed']}", profile_dir)
+    if any(part in ("", ".", "..") or "/" in part or "\\" in part for part in parts):
+        raise ValueError("Invalid job path component")
+    return Path(*parts)
+
+
+def validate_job(job, runner_version=RUNNER_VERSION):
+    config = job_config(job)
+    if (config.get("protocol_version") != PROTOCOL_VERSION
+            or config.get("runner_version") != RUNNER_VERSION
+            or config.get("runner_version") != runner_version):
+        raise ValueError("Runner or protocol version differs from the planned job")
+    path = Path(job["output"])
+    suffix = output_suffix(config)
+    if not path.is_absolute() or path.parts[-len(suffix.parts):] != suffix.parts:
+        raise ValueError("Output directory does not match the planned job")
+    return config
+
+
+def validate_checkpoint(checkpoint, config, device_type):
+    if not same_config(checkpoint.get("job_config"), config) or checkpoint.get("device_type") != device_type:
+        raise ValueError("Checkpoint does not match this run or device type")
 
 
 def make_plan(mode, root, profiles):
@@ -93,19 +129,18 @@ def make_plan(mode, root, profiles):
         methods = (OFF, FULL)
     elif mode != "table1":
         raise ValueError(mode)
-    code_id = hashlib.sha256(RUNNER.read_bytes()).hexdigest()
     jobs = []
     for row, seed, method in itertools.product(rows, SEEDS, methods):
-        identity = dict(DEFAULTS, runner_sha256=code_id, mode=mode, dataset=row["dataset"],
+        identity = dict(DEFAULTS, runner_version=RUNNER_VERSION, protocol_version=PROTOCOL_VERSION,
+                        mode=mode, dataset=row["dataset"],
                         suite=row["suite"], method=method, seed=seed, eval_seed=1024+1000*seed,
                         score_kind="normalized_return" if row["suite"] == "d4rl" else "success_rate",
                         profile=dict(row["profile"]), profile_source=row["profile_source"],
                         profile_key=row["profile_key"])
         if method == OFF:
             identity["lambda_max"] = 0.0
-        key = digest(identity)
-        path = Path(root).resolve() / mode / row["suite"] / row["dataset"] / method / f"seed_{seed}" / key
-        jobs.append(dict(identity, config_id=key, output=str(path)))
+        path = Path(root).resolve() / output_suffix(identity)
+        jobs.append(dict(identity, output=str(path)))
     return rows, jobs
 
 
@@ -116,11 +151,12 @@ def save_json(path, value):
 
 
 def register_job(job):
+    validate_job(job)
     out = Path(job["output"])
     out.mkdir(parents=True, exist_ok=True)
     path = out / "job.json"
     if path.exists():
-        if json.loads(path.read_text()) != job:
+        if not same_config(json.loads(path.read_text()), job):
             raise ValueError(f"Configuration differs from existing job: {out}")
     else:
         if any(out.iterdir()):
@@ -130,12 +166,14 @@ def register_job(job):
 
 
 def checked_scores(job):
+    config = validate_job(job)
     out = Path(job["output"])
-    if json.loads((out / "job.json").read_text()) != job:
+    if not same_config(json.loads((out / "job.json").read_text()), job):
         raise ValueError("job configuration mismatch")
     final = json.loads((out / "final.json").read_text())
-    keys = ("config_id", "dataset", "suite", "method", "seed", "steps", "score_kind", "profile")
-    if any(final.get(k) != job[k] for k in keys):
+    keys = ("dataset", "suite", "method", "seed", "steps", "score_kind", "profile")
+    if (not same_config(final.get("job_config"), config)
+            or any(not same_config(final.get(k), job[k]) for k in keys)):
         raise ValueError("final record differs from the planned job")
     scores = {}
     with (out / "metrics.csv").open(newline="") as f:
@@ -144,7 +182,7 @@ def checked_scores(job):
             if step not in GRID or step in scores:
                 raise ValueError(f"unexpected or duplicate evaluation step: {step}")
             expected = job["final_eval_episodes"] if step == STEPS else job["eval_episodes"]
-            if (row.get("config_id") != job["config_id"] or row.get("score_kind") != job["score_kind"]
+            if (row.get("job_config") != json_text(config) or row.get("score_kind") != job["score_kind"]
                 or any(row.get(k) != str(job[k]) for k in ("dataset", "suite", "method", "seed"))
                 or int(row["eval_episodes"]) != expected):
                 raise ValueError("wrong evaluation configuration")
@@ -211,9 +249,22 @@ def paired_rows(rows, data, mode):
 def aggregate(mode, root, rows, jobs):
     if not jobs:
         raise ValueError("Empty experiment plan")
-    key = digest([j["config_id"] for j in jobs])
-    out = Path(root).resolve() / "reports" / mode / key
+    methods = { "table1": (FULL,), "table2": ABLATIONS, "matched12": (OFF, FULL) }[mode]
+    expected = {(r["dataset"], method, seed) for r, method, seed in itertools.product(rows, methods, SEEDS)}
+    actual = [(j["dataset"], j["method"], j["seed"]) for j in jobs]
+    if set(actual) != expected or len(actual) != len(expected) or any(j["mode"] != mode for j in jobs):
+        raise ValueError("Report requires exactly one planned run per task, method and seed")
+    out = Path(root).resolve() / OUTPUT_NAMESPACE / "reports" / mode
     out.mkdir(parents=True, exist_ok=True)
+    receipt = out / "plan.json"
+    config = sorted((validate_job(j) for j in jobs), key=json_text)
+    if receipt.exists():
+        if not same_config(json.loads(receipt.read_text()), config):
+            raise ValueError("Report plan changed; use a separate --output directory")
+    else:
+        if any(out.iterdir()):
+            raise ValueError("Refusing unregistered existing report artifacts")
+        save_json(receipt, config)
     data, failures = {}, []
     for job in jobs:
         try:
@@ -252,7 +303,7 @@ def run_worker(jobs, gpu):
     for job in jobs:
         out = Path(job["output"])
         out.parent.mkdir(parents=True, exist_ok=True)
-        with (out.parent / (job["config_id"] + ".lock")).open("a") as lock:
+        with (out.parent / (out.name + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path = register_job(job)
             if (out / "final.json").exists():
