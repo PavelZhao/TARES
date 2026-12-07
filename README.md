@@ -1,43 +1,52 @@
 # TARES: transition-aligned residual estimation and stabilization
 
-TARES controls the local state sensitivity of the residual between a one-step value actor and a flow reference. The regularizer is used during training. Evaluation uses the one-step actor.
+TARES regularizes how the difference between a one-step actor and a flow reference changes near states in the training data. It uses symmetric probes along logged transitions and evaluates the actor and reference with the same latent input. Only the one-step actor is used at evaluation time.
 
-## Experiments
+## Setup
 
-| Entry | Scope | Runs |
-| --- | --- | ---: |
-| [Table 1 notebook](TARES_Table1.ipynb) | 50 state-based OGBench singletasks; 9 D4RL MuJoCo, 6 AntMaze and 12 Adroit tasks | 231 |
-| [Table 2 notebook](TARES_Focused_Ablations_3Task_3Seed_1M_DualCell.ipynb) | Full TARES, no projection, persistent auxiliary loss, Gaussian amplitude and uniform amplitude on AntSoccer-Arena task 4, Scene task 2 and Pen-Cloned | 45 |
-| [Auxiliary-off control notebook](TARES_Supported12_3Seed_1M_DualCell.ipynb) | Same-code TARES and auxiliary-off control on a 12-task subset | 72 |
+Run from the repository root on Linux with CUDA-enabled PyTorch 2.5 or newer and NumPy. Use OGBench 1.1.x for OGBench experiments. For D4RL, follow the [D4RL installation instructions](https://github.com/Farama-Foundation/D4RL#installation) and use a working legacy Gym and `mujoco-py` setup with NumPy 1.26 and Cython 0.29. You can install the benchmarks in separate environments and use the same absolute output directory for both. Planning and aggregation use only Python; training requires the benchmark environments and datasets.
 
-Each configuration uses three training seeds (0, 1, 2) and 1M updates. The D4RL common average covers 23 non-overlapping tasks: 9 MuJoCo, 6 AntMaze and 8 Adroit human/cloned. The 4 Adroit expert tasks enter Adroit (12) only. Table 1 commands generate the TARES column; published comparison scores follow their cited sources.
+## Experiment types
 
-[The task manifest](paper_tasks.csv) lists every environment ID, group, and actor/critic setting. OGBench uses the corresponding GFP family profiles and D4RL AntMaze/Adroit use the task profiles from the [GFP parameter table](https://github.com/Simple-Robotics/guided-flow-policy/blob/1abbd5f0e287caf9bda70e7bc655d0a499ac8401/hyperparams/gfp_params.csv). D4RL MuJoCo presets transfer the corresponding GFP Minari-medium profile for each locomotor. If using a different task profile, pass a complete manifest with `--profiles <csv>`; task membership, table grouping, and the reference-flow integration budget stay fixed (10 Euler steps, or 30 for HumanoidMaze-Large).
+### Benchmark evaluation
 
-## Setup and commands
+[Benchmark notebook](TARES_Table1.ipynb) · CLI: `table1`
 
-Run from the repository root on Linux with a CUDA-enabled PyTorch installation (2.5 or newer), NumPy and the benchmark packages. Use OGBench 1.1.x for the OGBench runs. For legacy D4RL use a working Gym/D4RL and `mujoco-py` setup, NumPy 1.26 and Cython 0.29; see the [D4RL installation instructions](https://github.com/Farama-Foundation/D4RL#installation). The two benchmark runtimes can be installed in separate environments and run with `--suite ogbench` and `--suite d4rl` against the same absolute output directory. Dataset download and simulator setup are needed only for execution.
+Train TARES on 50 state-based OGBench singletasks and 27 D4RL tasks (9 MuJoCo, 6 AntMaze and 12 Adroit). Each OGBench category equally weights its five tasks. The D4RL common aggregate uses 9 MuJoCo, 6 AntMaze and 8 Adroit human/cloned tasks. The four Adroit expert tasks belong to the separate full Adroit aggregate. The benchmark summary reports the standard deviation across per-seed group means. Published baselines are cited separately.
+
+### Component ablations
+
+[Ablation notebook](TARES_Focused_Ablations_3Task_3Seed_1M_DualCell.ipynb) · CLI: `table2`
+
+Compare full TARES with four variants: no gradient projection, persistent auxiliary loss, Gaussian probe amplitudes, and uniform probe amplitudes. The runs use AntSoccer-Arena task 4, Scene task 2, and Pen-Cloned. Both amplitude variants keep the logged transition direction. The report pairs task and seed against full TARES. Final uses the 1M checkpoint; Late equally weights the 250K, 500K, 750K and 1M checkpoints.
+
+### Auxiliary-off control
+
+[Control notebook](TARES_Supported12_3Seed_1M_DualCell.ipynb) · CLI: `matched12`
+
+Compare TARES with the auxiliary term disabled in the same code on the 12 tasks marked in the [task manifest](paper_tasks.csv), keeping the matching task and seed settings.
+
+## How to run
+
+Set `experiment` to `table1`, `table2`, or `matched12`:
 
 ```sh
-python paper.py plan table1
-python paper.py run table1 --suite ogbench --gpu 0 --output ./runs
-python paper.py run table1 --suite d4rl --gpu 0 --output ./runs
-python paper.py aggregate table1 --output ./runs
-
-python paper.py plan table2
-python paper.py run table2 --suite ogbench --gpu 0 --output ./runs
-python paper.py run table2 --suite d4rl --gpu 0 --output ./runs
-python paper.py aggregate table2 --output ./runs
+experiment=table1
+output="$PWD/runs"
+python paper.py plan "$experiment" --output "$output"
+python paper.py run "$experiment" --suite ogbench --gpu 0 --output "$output"
+python paper.py run "$experiment" --suite d4rl --gpu 0 --output "$output"
+python paper.py aggregate "$experiment" --output "$output"
 ```
 
-Replace the experiment name with `matched12` for the auxiliary-off subset. For independent workers use one shard per process, for example `--shards 2 --shard 0 --gpu 0` and `--shards 2 --shard 1 --gpu 1`, with the same suite and output root. Use the same manifest for planning, training, and aggregation. `plan` prints resolved settings without importing either simulator or starting training.
+For parallel workers, use one shard per process, for example `--shards 2 --shard 0 --gpu 0` and `--shards 2 --shard 1 --gpu 1`, with the same suite and output root. Use the same manifest and code revision for planning, running and aggregation. To try alternate task profiles, pass the complete CSV via `--profiles <csv>` to each command and use a separate output directory. Task membership, experiment grouping and reference-flow step counts stay fixed.
 
-The progress evaluations at 250K, 500K and 750K use 20 episodes each; the 1M evaluation uses 100. OGBench scores are success rates and D4RL scores are normalized returns, both on the 0–100 convention (D4RL scores can extend beyond it). For Table 2, Final uses the 1M score and Late weights the four evaluation checkpoints equally. The summary averages matched task–seed differences relative to full TARES. Table 1 groups equally weight tasks and reports the standard deviation across per-seed group means. The report scripts require the complete task, method, seed and checkpoint sets. If anything is missing, see `incomplete_runs.csv` instead of a partial paper table.
+Each training configuration uses seeds 0, 1 and 2 and 1M updates. Evaluation uses 20 episodes at 250K, 500K and 750K, and 100 at 1M. OGBench reports success rates and D4RL reports normalized returns. Each run saves its configuration and checkpoints under the current source revision. To resume, use the same code, settings and output directory. Aggregation requires every planned run and evaluation checkpoint; look for the report or `incomplete_runs.csv` in the printed `reports/<experiment>/` directory.
 
-Each job saves its full configuration and checkpoints under a run directory named for the current protocol and training source. Launching, resuming, skipping completed jobs, and reporting all check that the saved settings and training source match the current plan. Source edits automatically use a new directory. Earlier outputs are left in place; to resume an earlier run, use the same code revision and settings that started it. Reports are written under that run directory in `reports/<experiment>/`. Use a separate `--output` directory for a different manifest.
+## Implementation settings
 
-## Implementation
+The [task manifest](paper_tasks.csv) records environment IDs and actor/critic settings. The default profiles use [GFP settings](https://github.com/Simple-Robotics/guided-flow-policy/blob/1abbd5f0e287caf9bda70e7bc655d0a499ac8401/hyperparams/gfp_params.csv) for OGBench families and D4RL AntMaze/Adroit tasks. D4RL MuJoCo uses the corresponding GFP Minari-medium settings for each locomotor. Reference integration uses 10 Euler steps, or 30 for HumanoidMaze-Large.
 
-[The training runner](tares_runner.py) constructs the transition-aligned symmetric probes and evaluates the actor–flow residual using a shared latent. It calibrates an exponential moving average of the batch 75th percentile from 100K to 200K, then applies the gated excess penalty, conflict projection and 0.25 gradient norm cap. The auxiliary weight follows a sine-squared window at normalized training progress `0.20 < step / total_updates < 0.7333`, with maximum 0.03. At 1M updates, the endpoints are 200,000 and 733,300; the weight is zero at both endpoints. The persistent variant keeps the auxiliary term available after calibration. The amplitude variants change the amplitude source while keeping the logged transition direction.
+The [training runner](tares_runner.py) calibrates an exponential moving average of the batch 75th percentile from 100K to 200K updates. It then applies the gated excess penalty and projects conflicting gradients, capping the auxiliary gradient at one quarter of the primary gradient norm. In full TARES the auxiliary weight follows a sine-squared window between 200,000 and 733,300 updates, with maximum 0.03 and zero weight at both endpoints. The persistent variant keeps the auxiliary term available after calibration.
 
-Run the local protocol checks with `python -m unittest -q`.
+Run the protocol checks with `python -m unittest -q`.
