@@ -2,11 +2,16 @@ import collections
 import csv
 import io
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stdout
 import paper as p
+import run_identity
 
 
 class Protocol(unittest.TestCase):
@@ -148,12 +153,83 @@ class Protocol(unittest.TestCase):
                         dict(ckpt, job_config=dict(config, seed=False))):
             with self.assertRaisesRegex(ValueError, "Checkpoint does not match"):
                 p.validate_checkpoint(altered, config, "cuda")
-        with self.assertRaisesRegex(ValueError, "Runner or protocol version"):
-            p.validate_job(job, runner_version="old")
-        with self.assertRaisesRegex(ValueError, "Runner or protocol version"):
+        with self.assertRaisesRegex(ValueError, "Runner source or protocol version"):
+            p.validate_job(dict(job, runner_version="old"))
+        with self.assertRaisesRegex(ValueError, "Runner source or protocol version"):
             p.validate_job(dict(job, protocol_version="old"))
         with self.assertRaisesRegex(ValueError, "Output directory"):
             p.validate_job(dict(job, output=str(self.root / "previous-run")))
+
+    def test_runner_source_edit_changes_actual_cli_plan_without_version_bump(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        for name in ("paper.py", "run_identity.py", "tares_runner.py", "paper_tasks.csv"):
+            shutil.copyfile(p.HERE / name, checkout / name)
+        command = [sys.executable, "-B", str(checkout / "paper.py"), "plan", "table2",
+                   "--output", str(self.root / "runs")]
+        original = json.loads(subprocess.check_output(command, text=True))["plan"]
+        runner = checkout / "tares_runner.py"
+        before = runner.read_bytes().replace(b"\r\n", b"\n")
+        runner.write_bytes(before.replace(b"\n", b"\r\n"))
+        self.assertEqual(json.loads(subprocess.check_output(command, text=True))["plan"], original)
+        old = b"maximum * math.sin(math.pi * u) ** 2"
+        self.assertEqual(before.count(old), 1)
+        runner.write_bytes(before.replace(old, old[:-1] + b"4"))
+        updated = json.loads(subprocess.check_output(command, text=True))["plan"]
+        self.assertEqual(len(original), 45)
+        self.assertEqual(len(updated), len(original))
+        for old_job, new_job in zip(original, updated):
+            ignore = {"source_revision", "output"}
+            self.assertEqual({k: v for k, v in old_job.items() if k not in ignore},
+                             {k: v for k, v in new_job.items() if k not in ignore})
+            self.assertNotEqual(old_job["source_revision"], new_job["source_revision"])
+            self.assertNotEqual(old_job["output"], new_job["output"])
+
+    def test_source_mismatch_blocks_start_resume_skip_and_aggregation(self):
+        rows, jobs = self.make("table2")
+        example = next(j for j in jobs if j["suite"] == "d4rl")
+        for job in jobs:
+            self.fake(job)
+        with redirect_stdout(io.StringIO()):
+            old_report = p.aggregate("table2", self.root, rows, jobs)
+        old_report_bytes = old_report.read_bytes()
+        old_job = Path(example["output"]) / "job.json"
+        old_job_bytes = old_job.read_bytes()
+        ckpt = dict(job_config=p.job_config(example), device_type="cuda")
+
+        with patch.object(p.subprocess, "run") as runner:
+            p.run_worker([example], gpu=None)
+            runner.assert_not_called()
+
+        new_identity = dict(run_identity.current_identity(), source_revision="updated-source")
+        with patch.object(p, "current_identity", return_value=new_identity):
+            for action in (lambda: p.validate_job(example), lambda: p.register_job(example),
+                           lambda: p.run_worker([example], gpu=None),
+                           lambda: p.aggregate("table2", self.root, rows, jobs)):
+                with self.assertRaisesRegex(ValueError, "Runner source or protocol version"):
+                    action()
+            _, new_jobs = self.make("table2")
+            updated = next(j for j in new_jobs if j["suite"] == "d4rl")
+            with self.assertRaisesRegex(ValueError, "Checkpoint does not match"):
+                p.validate_checkpoint(ckpt, p.validate_job(updated), "cuda")
+            new_job = p.register_job(updated)
+            for name in ("metrics.csv", "final.json"):
+                shutil.copyfile(old_job.parent / name, new_job.parent / name)
+            with patch.object(p.subprocess, "run") as runner:
+                with self.assertRaisesRegex(ValueError, "final record differs"):
+                    p.run_worker([updated], gpu=None)
+                runner.assert_not_called()
+            with self.assertRaises(SystemExit):
+                p.aggregate("table2", self.root, rows, new_jobs)
+            final = new_job.parent / "final.json"
+            final.unlink()
+            (new_job.parent / "metrics.csv").unlink()
+            with patch.object(p.subprocess, "run") as runner, redirect_stdout(io.StringIO()):
+                p.run_worker([updated], gpu=None)
+                runner.assert_called_once()
+        self.assertEqual(old_report.read_bytes(), old_report_bytes)
+        self.assertEqual(old_job.read_bytes(), old_job_bytes)
+        self.assertEqual(list(self.root.rglob("table2.csv")), [old_report])
 
     def test_rejects_changed_plan_without_removing_earlier_report(self):
         rows, jobs = self.make("table2")

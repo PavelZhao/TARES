@@ -19,8 +19,6 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-RUNNER_VERSION = "1"  # Bump with the planner when training behavior changes.
-
 
 # ============================================================
 # Utilities
@@ -774,7 +772,7 @@ def train(job: Dict[str, Any]):
     seed = int(job["seed"])
     output = Path(job["output"])
     from paper import json_text, same_config, validate_checkpoint, validate_job
-    config = validate_job(job, runner_version=RUNNER_VERSION)
+    config = validate_job(job)
     config_text = json_text(config)
     if (not same_config(json.loads((output / "job.json").read_text()), job)
             or (output / "final.json").exists()):
