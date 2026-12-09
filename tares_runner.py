@@ -19,6 +19,8 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from evaluation_metrics import checked_aggregate_score, ogbench_success_flag
+
 
 # ============================================================
 # Utilities
@@ -724,10 +726,12 @@ def evaluate_policy(env, ds: DatasetArrays, actor: OneStepActor, *, episodes: in
                 total += reward
                 done = terminated or truncated
                 guard += 1
-                if isinstance(info, dict):
+                if ds.suite == "ogbench":
+                    if isinstance(info, dict) and isinstance(info.get("success"), np.generic):
+                        info = {**info, "success": info["success"].item()}
+                    success = max(success, ogbench_success_flag(info))
+                elif isinstance(info, dict):
                     success = max(success, finite_float(info.get("success", 0.0), 0.0))
-                if ds.suite == "ogbench" and terminated:
-                    success = max(success, 1.0)
                 if ds.suite == "d4rl" and ds.name.startswith("antmaze-") and reward > 0:
                     success = max(success, 1.0)
             returns.append(total)
@@ -1202,6 +1206,7 @@ def train(job: Dict[str, Any]):
         if len(found) != 1 or found[0].get("job_config") != config_text:
             raise ValueError("Final checkpoint is missing its unique evaluation")
         final_eval = {k: float(found[0][k]) for k in ("score", "raw_return", "success_rate")}
+    checked_aggregate_score(final_eval, job["score_kind"])
     try:
         from importlib import metadata as _metadata
         ogbench_version = _metadata.version("ogbench") if suite == "ogbench" else None

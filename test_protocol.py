@@ -12,6 +12,7 @@ from unittest.mock import patch
 from contextlib import redirect_stdout
 import paper as p
 import run_identity
+from evaluation_metrics import ogbench_success_flag
 
 
 class Protocol(unittest.TestCase):
@@ -24,17 +25,21 @@ class Protocol(unittest.TestCase):
     def make(self, mode):
         return p.make_plan(mode, self.root, self.manifest)
 
-    def fake(self, j, omit=(), duplicate=None, wrong_episodes=False, changed_final=None, wrong_config=False):
+    def fake(self, j, omit=(), duplicate=None, wrong_episodes=False, changed_final=None, wrong_config=False, overrides=None, rate_overrides=None, final_rate=None):
         path = p.register_job(j).parent
         rows = [dict(step=s, dataset=j["dataset"], suite=j["suite"], method=j["method"], seed=j["seed"],
                      job_config="{}" if wrong_config else p.json_text(p.job_config(j)), score_kind=j["score_kind"],
                      eval_episodes=1 if wrong_episodes else j["final_eval_episodes"] if s==p.STEPS else j["eval_episodes"],
                      score=i+1) for i,s in enumerate(p.GRID) if s not in omit]
+        for row in rows:
+            row["score"] = (overrides or {}).get(row["step"], row["score"])
+            row["success_rate"] = (rate_overrides or {}).get(row["step"], row["score"])
         if duplicate is not None:
             rows.append(dict(next(row for row in rows if row["step"] == duplicate)))
         p.write_csv(path/"metrics.csv",rows)
         result = {k: j[k] for k in ("dataset","suite","method","seed","steps","score_kind","profile")}
         result.update(job_config=p.job_config(j), eval_episodes=j["final_eval_episodes"], score=4 if changed_final is None else changed_final)
+        result["success_rate"] = result["score"] if final_rate is None else final_rate
         p.save_json(path/"final.json",result)
 
     def test_complete_matrices(self):
@@ -124,6 +129,51 @@ class Protocol(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     p.checked_scores(j)
 
+    def test_ogbench_requires_a_binary_environment_success_flag(self):
+        for flag in (0, 1, 0.0, 1.0, False, True):
+            self.assertEqual(ogbench_success_flag({"success": flag}), float(flag))
+        for info in ({}, None, {"success": -1}, {"success": 2}, {"success": 0.5},
+                     {"success": float("nan")}, {"success": "1"}, {"success": 1+0j}):
+            with self.subTest(info=info), self.assertRaisesRegex(ValueError, "OGBench"):
+                ogbench_success_flag(info)
+
+    def test_ogbench_bounds_and_metric_agreement(self):
+        _, jobs = self.make("table2")
+        job = next(j for j in jobs if j["suite"] == "ogbench")
+        self.fake(job, overrides={p.GRID[0]: 0, p.STEPS: 100}, changed_final=100)
+        self.assertEqual(p.checked_scores(job), (100, 26.25))
+        for kwargs in ({"overrides": {p.GRID[0]: -0.1}},
+                       {"overrides": {p.STEPS: 120}, "changed_final": 120},
+                       {"overrides": {p.GRID[0]: "nan"}},
+                       {"rate_overrides": {p.GRID[0]: 2}},
+                       {"final_rate": 120}, {"final_rate": 3}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.fake(job, **kwargs)
+                p.checked_scores(job)
+
+    def test_d4rl_normalized_returns_are_not_percentages(self):
+        _, jobs = self.make("table2")
+        job = next(j for j in jobs if j["suite"] == "d4rl")
+        self.fake(job, overrides={p.GRID[0]: -20, p.STEPS: 120},
+                  rate_overrides={p.GRID[0]: 0, p.STEPS: 0}, changed_final=120, final_rate=0)
+        self.assertEqual(p.checked_scores(job), (120, 26.25))
+
+    def test_ogbench_out_of_range_prevents_public_summary(self):
+        rows, jobs = self.make("table2")
+        for job in jobs:
+            self.fake(job)
+        with redirect_stdout(io.StringIO()):
+            report = p.aggregate("table2", self.root, rows, jobs)
+        bad = next(j for j in jobs if j["suite"] == "ogbench")
+        self.fake(bad, overrides={p.STEPS: 120}, changed_final=120)
+        with self.assertRaises(SystemExit):
+            p.aggregate("table2", self.root, rows, jobs)
+        self.assertFalse(report.exists())
+        with (report.parent / "incomplete_runs.csv").open() as stream:
+            bad_rows = list(csv.DictReader(stream))
+        self.assertEqual(len(bad_rows), 1)
+        self.assertIn("[0, 100]", bad_rows[0]["issue"])
+
     def test_table2_requires_all_45_runs_and_all_pairs(self):
         rows,jobs=self.make("table2")
         for j in jobs[:-1]:self.fake(j)
@@ -163,7 +213,7 @@ class Protocol(unittest.TestCase):
     def test_runner_source_edit_changes_actual_cli_plan_without_version_bump(self):
         checkout = self.root / "checkout"
         checkout.mkdir()
-        for name in ("paper.py", "run_identity.py", "tares_runner.py", "paper_tasks.csv"):
+        for name in (*run_identity._SOURCES, "paper_tasks.csv"):
             shutil.copyfile(p.HERE / name, checkout / name)
         command = [sys.executable, "-B", str(checkout / "paper.py"), "plan", "table2",
                    "--output", str(self.root / "runs")]

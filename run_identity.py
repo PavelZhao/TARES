@@ -6,7 +6,7 @@ from pathlib import Path
 PROTOCOL_VERSION = "2"
 RUNNER_VERSION = "1"
 _ROOT = Path(__file__).resolve().parent
-_SOURCES = ("paper.py", "run_identity.py", "tares_runner.py")
+_SOURCES = ("paper.py", "run_identity.py", "tares_runner.py", "evaluation_metrics.py")
 
 
 def current_identity():

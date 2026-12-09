@@ -11,6 +11,7 @@ import subprocess
 import sys
 from urllib.parse import quote
 
+from evaluation_metrics import checked_aggregate_score
 from run_identity import current_identity, output_namespace
 
 HERE = Path(__file__).resolve().parent
@@ -184,13 +185,11 @@ def checked_scores(job):
                 or any(row.get(k) != str(job[k]) for k in ("dataset", "suite", "method", "seed"))
                 or int(row["eval_episodes"]) != expected):
                 raise ValueError("wrong evaluation configuration")
-            score = float(row["score"])
-            if not math.isfinite(score):
-                raise ValueError("nonfinite score")
-            scores[step] = score
+            scores[step] = checked_aggregate_score(row, job["score_kind"])
     if set(scores) != set(GRID):
         raise ValueError(f"expected evaluation steps {GRID}, found {sorted(scores)}")
-    if final["eval_episodes"] != job["final_eval_episodes"] or float(final["score"]) != scores[STEPS]:
+    final_score = checked_aggregate_score(final, job["score_kind"])
+    if final["eval_episodes"] != job["final_eval_episodes"] or final_score != scores[STEPS]:
         raise ValueError("final score does not match the 1M evaluation")
     return scores[STEPS], stats.mean(scores[s] for s in GRID)
 
