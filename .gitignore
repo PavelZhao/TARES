@@ -1,3 +1,20 @@
 runs/
 __pycache__/
 .ipynb_checkpoints/
+
+# Local experiment inputs and outputs, not release files.
+outputs/
+results/
+logs/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.msgpack
+*.pkl
+*.hdf5
+*.h5
+*.npz
+*.npy
+*.parquet
