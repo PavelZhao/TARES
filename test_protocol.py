@@ -25,12 +25,14 @@ class Protocol(unittest.TestCase):
     def make(self, mode):
         return p.make_plan(mode, self.root, self.manifest)
 
-    def fake(self, j, omit=(), duplicate=None, wrong_episodes=False, changed_final=None, wrong_config=False, overrides=None, rate_overrides=None, final_rate=None):
+    def fake(self, j, omit=(), duplicate=None, wrong_episodes=False, changed_final=None, wrong_config=False, overrides=None, rate_overrides=None, final_rate=None,
+             raw_overrides=None, final_raw=None):
         path = p.register_job(j).parent
         rows = [dict(step=s, dataset=j["dataset"], suite=j["suite"], method=j["method"], seed=j["seed"],
                      job_config="{}" if wrong_config else p.json_text(p.job_config(j)), score_kind=j["score_kind"],
                      eval_episodes=1 if wrong_episodes else j["final_eval_episodes"] if s==p.STEPS else j["eval_episodes"],
-                     score=i+1) for i,s in enumerate(p.GRID) if s not in omit]
+                     score=5*(i+1) if j["suite"] == "ogbench" else i+1,
+                     raw_return=(raw_overrides or {}).get(s, 42)) for i,s in enumerate(p.GRID) if s not in omit]
         for row in rows:
             row["score"] = (overrides or {}).get(row["step"], row["score"])
             row["success_rate"] = (rate_overrides or {}).get(row["step"], row["score"])
@@ -38,7 +40,9 @@ class Protocol(unittest.TestCase):
             rows.append(dict(next(row for row in rows if row["step"] == duplicate)))
         p.write_csv(path/"metrics.csv",rows)
         result = {k: j[k] for k in ("dataset","suite","method","seed","steps","score_kind","profile")}
-        result.update(job_config=p.job_config(j), eval_episodes=j["final_eval_episodes"], score=4 if changed_final is None else changed_final)
+        result.update(job_config=p.job_config(j), eval_episodes=j["final_eval_episodes"],
+                      score=(20 if j["suite"] == "ogbench" else 4) if changed_final is None else changed_final,
+                      raw_return=42 if final_raw is None else final_raw)
         result["success_rate"] = result["score"] if final_rate is None else final_rate
         p.save_json(path/"final.json",result)
 
@@ -116,7 +120,8 @@ class Protocol(unittest.TestCase):
     def test_exact_checkpoint_and_final_score(self):
         _,jobs=self.make("table2")
         self.fake(jobs[0])
-        self.assertEqual(p.checked_scores(jobs[0]),(4,2.5))
+        self.assertEqual(p.checked_scores(jobs[0]),
+                         (20, 12.5) if jobs[0]["suite"] == "ogbench" else (4, 2.5))
 
     def test_rejects_partial_duplicate_wrong_config_and_episodes(self):
         _,jobs=self.make("table2")
@@ -137,15 +142,61 @@ class Protocol(unittest.TestCase):
             with self.subTest(info=info), self.assertRaisesRegex(ValueError, "OGBench"):
                 ogbench_success_flag(info)
 
+    def test_evaluation_rejects_partial_and_nonfinite_episodes(self):
+        import ast
+        from contextlib import nullcontext
+        from math import isfinite
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        # Exercise the production loop with deterministic test doubles; no GPU,
+        # Gym, benchmark dataset, Torch or optional Python dependency required.
+        source = ast.parse(p.RUNNER.read_text())
+        fn = next(node for node in source.body if isinstance(node, ast.FunctionDef)
+                  and node.name == "evaluate_policy")
+        value = Mock()
+        value.unsqueeze.return_value = value
+        value.clamp.return_value = [value]
+        value.cpu.return_value = value
+        value.numpy.return_value = [0.0]
+        actor = Mock(training=True, action_dim=1, return_value=value)
+        avg = lambda x: sum(x) / len(x)
+        np = SimpleNamespace(
+            float32=float, generic=(), asarray=lambda x, _: x, mean=avg,
+            random=SimpleNamespace(default_rng=lambda _: Mock()),
+        )
+        call = Mock()
+        scope = dict(np=np, math=SimpleNamespace(isfinite=isfinite), env_reset=lambda *_: ([0.0], {}),
+                     env_step=call, denormalize_action=lambda a, *_: a,
+                     ogbench_success_flag=ogbench_success_flag,
+                     DatasetArrays=object, OneStepActor=object,
+                     torch=SimpleNamespace(device=object, no_grad=nullcontext,
+                                           as_tensor=lambda *a, **k: value, float32=float))
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(p.RUNNER), "exec"), scope)
+        evaluate = scope["evaluate_policy"]
+        env = SimpleNamespace(spec=SimpleNamespace(max_episode_steps=1))
+        dataset = SimpleNamespace(suite="ogbench", action_low=[-1.0], action_high=[1.0])
+        call.return_value = ([0.0], 1.0, True, False, {"success": 1})
+        self.assertEqual(evaluate(env, dataset, actor, episodes=1, seed=0, device="cpu"),
+                         {"score": 100.0, "raw_return": 1.0, "success_rate": 100.0})
+        for reward, done, reason in ((0.0, False, "horizon"), (float("nan"), True, "nonfinite")):
+            call.return_value = ([0.0], reward, done, False, {"success": 1})
+            actor.train.reset_mock()
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                evaluate(env, dataset, actor, episodes=1, seed=0, device="cpu")
+            actor.train.assert_called_once_with(True)
+
     def test_ogbench_bounds_and_metric_agreement(self):
         _, jobs = self.make("table2")
         job = next(j for j in jobs if j["suite"] == "ogbench")
         self.fake(job, overrides={p.GRID[0]: 0, p.STEPS: 100}, changed_final=100)
-        self.assertEqual(p.checked_scores(job), (100, 26.25))
+        self.assertEqual(p.checked_scores(job), (100, 31.25))
         for kwargs in ({"overrides": {p.GRID[0]: -0.1}},
                        {"overrides": {p.STEPS: 120}, "changed_final": 120},
                        {"overrides": {p.GRID[0]: "nan"}},
                        {"rate_overrides": {p.GRID[0]: 2}},
+                       {"overrides": {p.GRID[0]: 1}},
+                       {"overrides": {p.STEPS: 99.5}, "changed_final": 99.5},
                        {"final_rate": 120}, {"final_rate": 3}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.fake(job, **kwargs)
@@ -158,21 +209,32 @@ class Protocol(unittest.TestCase):
                   rate_overrides={p.GRID[0]: 0, p.STEPS: 0}, changed_final=120, final_rate=0)
         self.assertEqual(p.checked_scores(job), (120, 26.25))
 
-    def test_ogbench_out_of_range_prevents_public_summary(self):
+    def test_raw_return_is_finite_and_final_rows_match(self):
+        _, jobs = self.make("table2")
+        for suite in ("ogbench", "d4rl"):
+            job = next(j for j in jobs if j["suite"] == suite)
+            for kwargs in ({"raw_overrides": {p.GRID[0]: "nan"}},
+                           {"raw_overrides": {p.STEPS: 41}}, {"final_raw": 41}):
+                with self.subTest(suite=suite, kwargs=kwargs):
+                    self.fake(job, **kwargs)
+                    with self.assertRaisesRegex(ValueError, "nonfinite score|final raw return"):
+                        p.checked_scores(job)
+
+    def test_impossible_ogbench_metric_prevents_public_summary(self):
         rows, jobs = self.make("table2")
         for job in jobs:
             self.fake(job)
         with redirect_stdout(io.StringIO()):
             report = p.aggregate("table2", self.root, rows, jobs)
         bad = next(j for j in jobs if j["suite"] == "ogbench")
-        self.fake(bad, overrides={p.STEPS: 120}, changed_final=120)
+        self.fake(bad, overrides={p.STEPS: 99.5}, changed_final=99.5)
         with self.assertRaises(SystemExit):
             p.aggregate("table2", self.root, rows, jobs)
         self.assertFalse(report.exists())
         with (report.parent / "incomplete_runs.csv").open() as stream:
             bad_rows = list(csv.DictReader(stream))
         self.assertEqual(len(bad_rows), 1)
-        self.assertIn("[0, 100]", bad_rows[0]["issue"])
+        self.assertIn("impossible for 100 episodes", bad_rows[0]["issue"])
 
     def test_table2_requires_all_45_runs_and_all_pairs(self):
         rows,jobs=self.make("table2")
