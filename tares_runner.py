@@ -708,35 +708,45 @@ def env_step(env, action):
 
 
 def evaluate_policy(env, ds: DatasetArrays, actor: OneStepActor, *, episodes: int, seed: int, device: torch.device):
+    if type(episodes) is not int or episodes <= 0:
+        raise ValueError("Evaluation episode count must be a positive integer")
     actor_was = actor.training
     actor.eval()
     returns, successes = [], []
     rng = np.random.default_rng(seed + 19)
-    with torch.no_grad():
-        for ep in range(int(episodes)):
-            obs, _ = env_reset(env, seed + ep)
-            total, success, done, guard = 0.0, 0.0, False, 0
-            max_steps = int(getattr(getattr(env, "spec", None), "max_episode_steps", 0) or 10_000)
-            while not done and guard < max_steps + 5:
-                s = torch.as_tensor(np.asarray(obs, np.float32), device=device).unsqueeze(0)
-                z = torch.as_tensor(rng.normal(size=(1, actor.action_dim)), device=device, dtype=torch.float32)
-                a_norm = actor(s, z).clamp(-1.0, 1.0)[0].cpu().numpy()
-                a = denormalize_action(a_norm, ds.action_low, ds.action_high)
-                obs, reward, terminated, truncated, info = env_step(env, a)
-                total += reward
-                done = terminated or truncated
-                guard += 1
-                if ds.suite == "ogbench":
-                    if isinstance(info, dict) and isinstance(info.get("success"), np.generic):
-                        info = {**info, "success": info["success"].item()}
-                    success = max(success, ogbench_success_flag(info))
-                elif isinstance(info, dict):
-                    success = max(success, finite_float(info.get("success", 0.0), 0.0))
-                if ds.suite == "d4rl" and ds.name.startswith("antmaze-") and reward > 0:
-                    success = max(success, 1.0)
-            returns.append(total)
-            successes.append(success)
-    actor.train(actor_was)
+    try:
+        with torch.no_grad():
+            for ep in range(int(episodes)):
+                obs, _ = env_reset(env, seed + ep)
+                total, success, done, guard = 0.0, 0.0, False, 0
+                max_steps = int(getattr(getattr(env, "spec", None), "max_episode_steps", 0) or 10_000)
+                while not done and guard < max_steps + 5:
+                    s = torch.as_tensor(np.asarray(obs, np.float32), device=device).unsqueeze(0)
+                    z = torch.as_tensor(rng.normal(size=(1, actor.action_dim)), device=device, dtype=torch.float32)
+                    a_norm = actor(s, z).clamp(-1.0, 1.0)[0].cpu().numpy()
+                    a = denormalize_action(a_norm, ds.action_low, ds.action_high)
+                    obs, reward, terminated, truncated, info = env_step(env, a)
+                    if not math.isfinite(reward):
+                        raise ValueError("Evaluation returned a nonfinite reward")
+                    total += reward
+                    done = terminated or truncated
+                    guard += 1
+                    if ds.suite == "ogbench":
+                        if isinstance(info, dict) and isinstance(info.get("success"), np.generic):
+                            info = {**info, "success": info["success"].item()}
+                        success = max(success, ogbench_success_flag(info))
+                    elif isinstance(info, dict):
+                        success = max(success, finite_float(info.get("success", 0.0), 0.0))
+                    if ds.suite == "d4rl" and ds.name.startswith("antmaze-") and reward > 0:
+                        success = max(success, 1.0)
+                if not done:
+                    raise ValueError("Evaluation episode exceeded its horizon without terminating")
+                if not math.isfinite(total):
+                    raise ValueError("Evaluation episode returned a nonfinite total")
+                returns.append(total)
+                successes.append(success)
+    finally:
+        actor.train(actor_was)
     raw_return = float(np.mean(returns))
     if ds.suite == "d4rl":
         score = float(env.get_normalized_score(raw_return)) * 100.0
@@ -1206,7 +1216,7 @@ def train(job: Dict[str, Any]):
         if len(found) != 1 or found[0].get("job_config") != config_text:
             raise ValueError("Final checkpoint is missing its unique evaluation")
         final_eval = {k: float(found[0][k]) for k in ("score", "raw_return", "success_rate")}
-    checked_aggregate_score(final_eval, job["score_kind"])
+    checked_aggregate_score(final_eval, job["score_kind"], final_eval_episodes)
     try:
         from importlib import metadata as _metadata
         ogbench_version = _metadata.version("ogbench") if suite == "ogbench" else None

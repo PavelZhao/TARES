@@ -25,10 +25,16 @@ def checked_score(value, score_kind):
     return score
 
 
-def checked_aggregate_score(record, score_kind):
+def checked_aggregate_score(record, score_kind, episodes):
+    if type(episodes) is not int or episodes <= 0:
+        raise ValueError("Evaluation episode count must be a positive integer")
+    checked_score(record["raw_return"], "raw_return")
     score = checked_score(record["score"], score_kind)
     if score_kind == "success_rate":
         rate = checked_score(record["success_rate"], score_kind)
         if rate != score:
             raise ValueError("OGBench score does not match success_rate")
+        successes = rate * episodes / 100.0
+        if not math.isclose(successes, round(successes), rel_tol=0.0, abs_tol=1e-9):
+            raise ValueError(f"OGBench success rate {rate} is impossible for {episodes} episodes")
     return score

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from urllib.parse import quote
 
-from evaluation_metrics import checked_aggregate_score
+from evaluation_metrics import checked_aggregate_score, checked_score
 from run_identity import current_identity, output_namespace
 
 HERE = Path(__file__).resolve().parent
@@ -175,6 +175,7 @@ def checked_scores(job):
             or any(not same_config(final.get(k), job[k]) for k in keys)):
         raise ValueError("final record differs from the planned job")
     scores = {}
+    final_raw = None
     with (out / "metrics.csv").open(newline="") as f:
         for row in csv.DictReader(f):
             step = int(row["step"])
@@ -185,12 +186,16 @@ def checked_scores(job):
                 or any(row.get(k) != str(job[k]) for k in ("dataset", "suite", "method", "seed"))
                 or int(row["eval_episodes"]) != expected):
                 raise ValueError("wrong evaluation configuration")
-            scores[step] = checked_aggregate_score(row, job["score_kind"])
+            scores[step] = checked_aggregate_score(row, job["score_kind"], expected)
+            if step == STEPS:
+                final_raw = checked_score(row["raw_return"], "raw_return")
     if set(scores) != set(GRID):
         raise ValueError(f"expected evaluation steps {GRID}, found {sorted(scores)}")
-    final_score = checked_aggregate_score(final, job["score_kind"])
+    final_score = checked_aggregate_score(final, job["score_kind"], job["final_eval_episodes"])
     if final["eval_episodes"] != job["final_eval_episodes"] or final_score != scores[STEPS]:
         raise ValueError("final score does not match the 1M evaluation")
+    if checked_score(final["raw_return"], "raw_return") != final_raw:
+        raise ValueError("final raw return does not match the 1M evaluation")
     return scores[STEPS], stats.mean(scores[s] for s in GRID)
 
 
